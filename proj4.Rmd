@@ -1,0 +1,562 @@
+---
+title: "proj4"
+author: "Hung Lin"
+date: "2026-03-17"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+knitr::opts_chunk$set(echo = TRUE)
+root <- rprojroot::find_root(rprojroot::has_file(".gitignore"))
+Sys.setenv("RICU_CONFIG_PATH" = file.path(root, "config"))
+source(file.path(root, "r/callbacks.R"))
+source(file.path(root, "r/helpers.R"))
+source(file.path(root, "r/op-helpers.R"))
+library(ricu)
+library(ggplot2)
+library(data.table)
+library(grf)
+library(xgboost)
+library(faircause)
+set.seed(2026)
+```
+
+```{r data}
+src <- "miiv"
+X <- "X_bmi"
+Y <- "Y_death"
+
+adm_info <- load_concepts("adm_episode", "miiv", verbose = FALSE)
+# subset to only first admission episode
+patient_ids <- id_col(adm_info[adm_episode == 1])
+bmi_var <- if (src == "miiv") "bmi_omr" else "bmi"
+```
+
+```{r}
+# load the BMI data
+dat <- load_concepts(bmi_var, src, patient_ids = patient_ids)
+dat <- dat[get(bmi_var) > 18.5]
+
+# get the confounders: 
+dat <- merge(dat, load_concepts(c("sex", "charlson", "age", "diag"), 
+                                src, patient_ids = patient_ids))
+dat[, sex := as.integer(sex == "Male")]
+
+# add SOFA
+sf <- load_concepts("sofa", src, patient_ids = patient_ids, explicit_wins = hours(12L))
+sf[, c(index_var(sf)) := NULL]
+dat <- merge(dat, sf, all.x = TRUE)
+
+# Y is mortality
+dod <- load_concepts("death", src, patient_ids = patient_ids)
+dod <- dod[, c(id_vars(dod), "death"), with=FALSE]
+dod[, death := as.integer(death)]
+dat <- merge(dat, dod, all.x = TRUE)
+
+# impute the missing values
+dat[is.na(sofa), sofa := 0]
+dat[is.na(charlson), charlson := 0]
+dat[is.na(age), age := 65]
+dat[is.na(death), death := 0]
+
+dat[, c(bmi_var) := as.integer(get(bmi_var) > 25)]
+setnames(dat, bmi_var, "X_bmi")
+setnames(dat, "death", "Y_death")
+setnames(dat, "age", "Z_age")
+setnames(dat, "sex", "Z_sex")
+setnames(dat, "charlson", "Z_charlson")
+setnames(dat, "diag", "W_diag")
+setnames(dat, "sofa", "W_sofa")
+setcolorder(dat, c("stay_id", "X_bmi", "Z_sex", "Z_age",
+                   "Z_charlson", "W_diag", "W_sofa", "Y_death"))
+
+saveRDS(dat, file = "proj3_metadata.rds")
+dat[, c(meta_vars(dat)) := NULL]
+dat[, Z_sex := NULL]
+saveRDS(dat, file = "proj3_data.rds")
+
+head(dat)
+```
+
+
+```{r}
+dat = readRDS("proj3_metadata.rds")
+dat$W_med = as.integer(dat$W_diag %in% c("CMED", "MED", "NMED", "OMED"))
+dat = merge(dat, load_concepts("elective", src, verbose=FALSE, 
+                               patient_ids = patient_ids), all.x = TRUE)
+setnames(dat, "elective", "W_elec")
+
+lact24 <- load_concepts("lact_24", src, patient_ids = patient_ids)
+dat <- merge(dat, lact24, all.x = TRUE)
+setnames(dat, "lact_24", "W_lact_24")
+dat[is.na(W_lact_24), W_lact_24 := 1]
+setnames(dat, "Z_charlson", "W_charlson")
+```
+
+
+```{r}
+cols = c("X_bmi", "Z_age", "W_charlson", "W_sofa", "W_lact_24", 
+         "W_med", "W_elec", "Y_death")
+corrplot(cor(dat[, ..cols]), mar = c(0, 0, 3, 0)) 
+
+title("Correlation Between Variables")
+```
+
+# TV measure -- difference between marginal expectations
+```{r}
+x <- dat[[X]]
+y <- dat[[Y]]
+
+# overall mortality rate: 0.054 (5% of people die)
+round(mean(y), 3)
+
+## TV measure: difference between marginal expectations (level 1)
+## people who are obese have mortality rates that is 0.011 (1.1 %) less than those who are not obese 
+## this is a 20% decrease. interesting. 
+TV <- mean(y[x == 1]) - mean(y[x == 0])
+round(TV, 3)
+```
+
+# functions
+```{r}
+cv_xgb <- function(df, y, weights = NULL, ...) {
+  
+  dtrain <- xgb.DMatrix(data = as.matrix(df), label = y, weight = weights)
+  params <- list(objective = "binary:logistic", eval_metric = "logloss")
+  
+  cv <- xgb.cv(
+    params = params,
+    data = dtrain,
+    nrounds = 1000,
+    nfold = 5,
+    early_stopping_rounds = 10,
+    verbose = FALSE,
+    ...
+  )
+  
+  mod <- xgb.train(
+    params = params,
+    data = dtrain,
+    nrounds = cv$best_iteration,
+    verbose = FALSE,
+    ...
+  )
+  
+  mod
+}
+
+pred_xgb <- function(mod, df_test, do_x = NULL, X = "X") {
+  if (!is.null(do_x)) df_test[[X]] <- do_x
+  predict(mod, as.matrix(df_test))
+}
+
+clip01 <- function(p, eps = 1e-3) pmin(pmax(p, eps), 1 - eps)
+
+```
+
+# AIPW
+```{r}
+Z <- c("Z_age") # set of confounders
+z <- dat[, ..Z]
+
+xgb_x_z <- cv_xgb(z, x)
+pi <- clip01(pred_xgb(xgb_x_z, z))
+
+xgb_y_xz <- cv_xgb(data.table(x = x, z), y)
+mu1 <- pred_xgb(xgb_y_xz, data.table(x = x, z), do_x = 1, X = "x")
+mu0 <- pred_xgb(xgb_y_xz, data.table(x = x, z), do_x = 0, X = "x")
+
+ATE_aipw <- mean(mu1 - mu0 + x * (y - mu1) / pi - (1 - x) * (y - mu0) / (1 - pi))
+
+ATE_aipw_boot <- c()
+for (b in seq_len(500)) {
+  b_idx <- sample.int(length(y), replace = TRUE)
+  ATE_aipw_boot <- c(
+    ATE_aipw_boot,
+    mean(
+      (mu1[b_idx] - mu0[b_idx]) +
+        x[b_idx] * (y[b_idx] - mu1[b_idx]) / pi[b_idx] -
+        (1 - x[b_idx]) * (y[b_idx] - mu0[b_idx]) / (1 - pi[b_idx])
+    )
+  )
+}
+
+ci_aipw <- c(
+  2 * ATE_aipw - quantile(ATE_aipw_boot, prob = 0.975),
+  2 * ATE_aipw - quantile(ATE_aipw_boot, prob = 0.025)
+)
+
+cat(round(ATE_aipw, 3), "[", round(ci_aipw[1], 3), ",", round(ci_aipw[2], 3), "]")
+
+```
+
+
+# Variational analysis
+```{r}
+X = "X_bmi"
+Y = "Y_death"
+W = c("W_charlson", "W_sofa", "W_elec", "W_med", "W_lact_24")
+Z = c("Z_age")
+
+fcb <- fairness_cookbook(data = dat, X = X, Z = Z, W = W, Y = Y, x0 = 0, x1 = 1)
+
+autoplot(fcb) +
+  labs(title="Total Variation Decomposition", y="Mortality difference (%)") + 
+  theme_minimal() +
+  scale_x_discrete(labels = c("Total Variation", "Direct", "Indirect","Confounded"), name = "Pathway") +
+  scale_fill_discrete(labels = c("Total Variation", "Direct", "Indirect","Confounded"), name = "Pathway") +
+  theme(legend.position = "none")
+```
+
+```{r}
+fcb$measures  
+```
+
+
+# adjust for age
+```{r}
+dat_copy = dat
+n_mc = listdat_copyn_mc = list(10^5, 10^5)
+dat[, age := round(Z_age)]
+
+# pre-compute age look-ups
+lookup <- replicate(17, NULL)
+for (i in seq(range(dat$age)[1], range(dat$age)[2])) {
+  
+  lookup[[i]] <- list(NULL)
+  lookup[[i]][[1]] <- which(dat$age == i & dat$X == 0)
+  lookup[[i]][[2]] <- which(dat$age == i & dat$X == 1)
+}
+
+if (max(dat$age) == 100) {
+  
+  if (length(lookup[[100]][[1]]) == 0) 
+    lookup[[100]][[1]] <- lookup[[99]][[1]]
+  
+  if (length(lookup[[98]][[1]]) == 0) 
+    lookup[[98]][[1]] <- lookup[[99]][[1]]
+}
+
+ret <- c()
+for (maj in c(0, 1)) {
+  
+  # sample age distribution
+  if (maj == 0 || n_mc[[1]] != n_mc[[2]])
+    ag <- sample(dat$age, n_mc[[maj + 1]], replace = TRUE)
+  
+  rows <- lapply(
+    unique(ag),
+    function(agi) {
+      
+      n_samp <- sum(ag == agi)
+      sample(x = lookup[[agi]][[maj + 1]], n_samp, replace = TRUE)
+    }
+  )
+  
+  ret <- if (maj == 0) dat[do.call(c, rows)] else rbind(ret, dat[do.call(c, rows)])
+}
+
+adj_dat <- ret
+```
+
+# effect heterogeneity 
+```{r}
+# fit the causal forest -- estimates effects
+crf <- causal_forest(
+  X = as.matrix(dat[, ..Z]), 
+  Y = as.numeric(dat$Y), # outcome variable
+  W = dat$X # treatment variable
+)
+
+# get conditional treatment effects (z-TE) for each row
+## cate = conditional average treatment effect
+dat[, cate := crf$predictions]
+
+dat[, mean(cate)]  # on average, higher bmi -> decrease in risk of death by 0.57%.
+dat[, mean(cate), by="X_bmi"] 
+# for those who are obese, being obese decreases mortality by 0.0061
+# for those who are not obese, being obese decreases mortality by 0.0051
+## obese people have some confounding factors for which obesity's mediators are lowering risk of death more significantly for them 
+```
+
+```{r}
+age = dat$Z_age
+age_group = integer(length(age))
+for(i in 1:length(age)){
+  a = age[i]
+  if(a >= 18 && a <25){
+    age_group[i] = 20
+  }
+  if(a >= 25 && a <30){
+    age_group[i] = 25
+  }
+  if(a >= 30 && a <35){
+    age_group[i] = 30
+  }
+  if(a >= 35 && a <40){
+    age_group[i] = 35
+  }
+  if(a >= 40 && a <45){
+    age_group[i] = 40
+  }
+  if(a >= 45 && a <50){
+    age_group[i] = 45
+  }
+  if(a >= 50 && a <55){
+    age_group[i] = 50
+  }
+  if(a >= 55 && a <60){
+    age_group[i] = 55
+  }
+  if(a >= 60 && a <65){
+    age_group[i] = 60
+  }
+  if(a >= 65 && a <70){
+    age_group[i] = 65
+  }
+  if(a >= 70 && a < 75){
+    age_group[i] = 70
+  }
+  if(a >= 75 && a <80){
+    age_group[i] = 75
+  }
+  if(a >= 80 && a < 85){
+    age_group[i] = 80
+  }
+  if(a >= 85 && a <= 91){
+    age_group[i] = 85
+  }
+}
+
+dat$age_group = age_group
+
+age_te <- dat[, list(zte = mean(cate), dev = sd(cate) / sqrt(.N), cnt = .N), 
+               by = c("age_group")]
+
+ggplot(age_te[cnt > 10], aes(x = age_group, y = zte)) + 
+  geom_point() + theme_bw() + theme_bw() + geom_line() +
+  geom_ribbon(aes(ymin=zte - 1.96 * dev, ymax = zte + 1.96 * dev), 
+              fill = "black", alpha = 0.3) + 
+  ggtitle("Heterogeneity: Age-Total Effect")
+
+```
+
+
+```{r}
+diag_dt <- data.table(
+  diag_index = 0:17, 
+  W_diag = c("MED", "CMED", "NMED", "OMED", "PSYCH", "GU", "TRAUM", 
+           "ENT", "CSURG", "NSURG", "ORTHO", "PSURG", "SURG", 
+           "TSURG", "VSURG", "GYN", "OBS", "DENT")
+)
+dat <- merge(dat, diag_dt,by = "W_diag")
+
+# split elective and non-elective surgeries
+dat[diag_index >= 5, diag_index := diag_index + 20 * W_elec]
+
+W_cnd <- c(setdiff(W, "W_diag"), "diag_index")
+
+source("r/cnd-effects.R")
+source("r/one-step-debiased.R")
+
+cndE_obj <- cnd_effect(dat, X = X, Z = Z, W = W_cnd, Y = Y, method = "osd")
+sel_covs <- c("diag_grp", "age")
+E_lst <- cmbn_E(sel_covs, "miiv")
+cde <- infer(cndE_obj, E_lst)
+plt_E_cnd(cde, sel_covs, "DE Heterogeneity")
+```
+
+
+# sensitivity
+```{r}
+data2 = dat_copy
+data2 = data2[, ..cols]
+logreg <- glm(Y_death ~ ., data = data2, family = "binomial")
+lr_coef <- summary(logreg)$coefficients
+lr_coef <- lr_coef[order(lr_coef[, 1], decreasing = TRUE), ]
+sel <- c(lr_coef[-8, 4] < 0.05, FALSE)
+cmb_sel <- rownames(lr_coef)[sel]
+
+dat_fin <- data2[, c("Y_death", cmb_sel), with=FALSE] 
+head(dat_fin)
+```
+
+# functions
+```{r}
+cv_xgb <- function(df, y, weights = NULL, ...) {
+
+  dtrain <- xgb.DMatrix(data = as.matrix(df), label = y, weight = weights)
+
+  binary <- all(y %in% c(0, 1))
+  if (binary) {
+
+    params <- list(objective = "binary:logistic", eval_metric = "logloss")
+  } else {
+
+    params <- list(objective = "reg:squarederror", eval_metric = "rmse")
+  }
+  
+  cv <- xgb.cv(
+    params = params,
+    data = dtrain,
+    nrounds = 1000,
+    nfold = 5,
+    early_stopping_rounds = 10,
+    prediction = TRUE,
+    verbose = FALSE, ...
+  )
+  
+  best_iter <- cv$best_iteration
+  if (is.null(best_iter)) {
+      best_iter <- nrounds_max
+  }
+
+  xgb <- xgb.train(
+    params = params,
+    data = dtrain,
+    # nrounds = cv$early_stop$best_iteration,
+    nrounds = cv$best_iteration,
+    verbose = FALSE, ...
+  )
+  attr(xgb, "binary") <- binary
+
+  xgb
+}
+
+pred_xgb <- function(xgb, df_test, intervention = NULL, X = "X") {
+
+  if (!is.null(intervention)) {
+
+    df_test[[X]] <- intervention
+  }
+
+  predict(xgb, as.matrix(df_test))
+}
+
+```
+
+
+```{r}
+z_bin <- cmb_sel
+x_nm <- "X_bmi"
+y_nm <- "Y_death"
+
+dat_fin$X_bmi = as.integer( !(as.logical(dat_fin$X_bmi)) )
+
+k <- 5L
+set.seed(1)
+fold_id <- sample.int(k, nrow(dat_fin), replace = TRUE)
+
+# predictors for outcome model (Y | X,Z)
+df_y_all <- dat_fin[, -c(y_nm), with = FALSE]
+y_all <- as.integer(dat_fin[[y_nm]])
+
+# storage (accumulate held-out sums across folds)
+s_y_x1 <- 0; s_y_x0 <- 0; n_tot <- 0L
+
+s_z1_x1 <- setNames(numeric(length(z_bin)), z_bin)  # sum P(Zj=1 | X=1, Z_-j)
+s_z1_x0 <- setNames(numeric(length(z_bin)), z_bin)  # sum P(Zj=1 | X=0, Z_-j)
+s_z0_x1 <- setNames(numeric(length(z_bin)), z_bin)  # sum P(Zj=0 | X=1, Z_-j)
+s_z0_x0 <- setNames(numeric(length(z_bin)), z_bin)  # sum P(Zj=0 | X=0, Z_-j)
+
+s_y_x1_z1 <- setNames(numeric(length(z_bin)), z_bin) # sum E[Y | X=1,Zj=1,Z_-j]
+s_y_x1_z0 <- setNames(numeric(length(z_bin)), z_bin) # sum E[Y | X=1,Zj=0,Z_-j]
+s_y_x0_z1 <- setNames(numeric(length(z_bin)), z_bin) # sum E[Y | X=0,Zj=1,Z_-j]
+s_y_x0_z0 <- setNames(numeric(length(z_bin)), z_bin) # sum E[Y | X=0,Zj=0,Z_-j)
+
+# cross-validated approach
+for (fold in seq_len(k)) {
+
+  idx_te <- which(fold_id == fold)
+  idx_tr <- which(fold_id != fold)
+  n_k <- length(idx_te)
+  n_tot <- n_tot + n_k
+
+  # outcome model: fit on train, predict risks on held-out under do(X=1) and do(X=0)
+  mod_y <- cv_xgb(df_y_all[idx_tr], y_all[idx_tr])
+
+  df_te <- copy(df_y_all[idx_te])
+  p_x1 <- pred_xgb(mod_y, df_te, intervention = 1L, X = x_nm)
+  p_x0 <- pred_xgb(mod_y, df_te, intervention = 0L, X = x_nm)
+
+  s_y_x1 <- s_y_x1 + sum(p_x1)  # sum_i \hat P(Y=1 | do(X=1), Z_i) over held-out i
+  s_y_x0 <- s_y_x0 + sum(p_x0)  # sum_i \hat P(Y=1 | do(X=0), Z_i) over held-out i
+
+  # per-confounder models / toggles
+  for (zj in z_bin) {
+
+    # selection model: Zj | X, Z_-j  (fit on train, predict on held-out)
+    df_x_all <- dat_fin[, c(x_nm, setdiff(names(dat_fin), c(y_nm, zj, x_nm))), with = FALSE]
+    y_z_all <- as.integer(dat_fin[[zj]])
+
+    mod_z <- cv_xgb(df_x_all[idx_tr], y_z_all[idx_tr])
+
+    df_x_te <- copy(df_x_all[idx_te])
+    q1 <- pred_xgb(mod_z, df_x_te, intervention = 1L, X = x_nm) # \hat P(Zj=1 | X=1, Z_-j)
+    q0 <- pred_xgb(mod_z, df_x_te, intervention = 0L, X = x_nm) # \hat P(Zj=1 | X=0, Z_-j)
+
+    s_z1_x1[zj] <- s_z1_x1[zj] + sum(q1)
+    s_z1_x0[zj] <- s_z1_x0[zj] + sum(q0)
+    s_z0_x1[zj] <- s_z0_x1[zj] + sum(1 - q1)  # \hat P(Zj=0 | X=1, Z_-j)
+    s_z0_x0[zj] <- s_z0_x0[zj] + sum(1 - q0)  # \hat P(Zj=0 | X=0, Z_-j)
+
+    # outcome strength: Y | X, Z. Using the *same* mod_y, toggle (X, Zj) on held-out.
+    df1 <- copy(df_te); df1[[x_nm]] <- 1L; df1[[zj]] <- 1L
+    df0 <- copy(df_te); df0[[x_nm]] <- 1L; df0[[zj]] <- 0L
+    s_y_x1_z1[zj] <- s_y_x1_z1[zj] + sum(pred_xgb(mod_y, df1))
+    s_y_x1_z0[zj] <- s_y_x1_z0[zj] + sum(pred_xgb(mod_y, df0))
+
+    df1 <- copy(df_te); df1[[x_nm]] <- 0L; df1[[zj]] <- 1L
+    df0 <- copy(df_te); df0[[x_nm]] <- 0L; df0[[zj]] <- 0L
+    s_y_x0_z1[zj] <- s_y_x0_z1[zj] + sum(pred_xgb(mod_y, df1))
+    s_y_x0_z0[zj] <- s_y_x0_z0[zj] + sum(pred_xgb(mod_y, df0))
+  }
+}
+
+
+```
+
+# TRR -- Total Risk Ratio
+```{r}
+# marginal RR^{obs} from cross-fitted risks
+trr_cv <- (s_y_x1 / n_tot) / (s_y_x0 / n_tot)
+trr_cv
+```
+
+# E value 
+```{r}
+e_val_cv <- trr_cv + sqrt(trr_cv * (trr_cv - 1))
+e_val_cv
+```
+Note that we switched the sign (X_bmi = 1 for healthy bmi, now) because the e value would have problems 
+
+# leave one out 
+```{r}
+# RR_{X Zj}: how much Zj's distribution changes across treatment groups (X->Z_j strength)
+rr_xz <- vapply(z_bin, function(zj) {
+  rr1 <- (s_z1_x1[zj] / n_tot) / (s_z1_x0[zj] / n_tot)  # Zj=1 contrast across X
+  rr0 <- (s_z0_x1[zj] / n_tot) / (s_z0_x0[zj] / n_tot)  # Zj=0 contrast across X
+  max(rr1, rr0)
+}, numeric(1))
+
+# RR_{Y Zj | X}: how much toggling Zj changes risk at fixed X (Z_j->Y strength)
+rr_yz <- vapply(z_bin, function(zj) {
+  rr_x1 <- (s_y_x1_z1[zj] / n_tot) / (s_y_x1_z0[zj] / n_tot) # within X=1
+  rr_x0 <- (s_y_x0_z1[zj] / n_tot) / (s_y_x0_z0[zj] / n_tot) # within X=0
+  max(rr_x1, rr_x0, 1/rr_x1, 1/rr_x0)
+}, numeric(1))
+
+# inverse bias factor: (r_xz+r_yz-1)/(r_xz*r_yz)
+uc_sum <- data.table(conf = z_bin, rr_xz = rr_xz, rr_yz = rr_yz)
+uc_sum[, inv_B := (rr_xz + rr_yz - 1) / (rr_xz * rr_yz)]
+uc_sum[, lower_bound := inv_B * trr_cv]
+setorder(uc_sum, -rr_xz)
+uc_sum
+
+```
+
+
